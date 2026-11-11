@@ -1,0 +1,9 @@
+{
+  "name": "Savanna Artisan Trading Cooperative",
+  "short_name": "SATC",
+  "start_url": "/index.html",
+  "display": "standalone",
+  "background_color": "#F6F1E7",
+  "theme_color": "#1F3A5F",
+  "icons": []
+}

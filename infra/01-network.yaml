@@ -1,0 +1,342 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SATC 01 - Network layer. Custom VPC 10.0.0.0/16 across two Availability Zones with
+  public, private-app and private-data subnets, Internet Gateway, NAT Gateway, route
+  tables, gateway endpoints (S3, DynamoDB), network ACLs, security groups and VPC Flow Logs.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: satc
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Lower-case prefix used for every resource name and export.
+  AdminCidr:
+    Type: String
+    Description: Your public IP as a /32 (from checkip.amazonaws.com), e.g. 102.65.10.20/32. Used for the admin SSH rule.
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
+
+Resources:
+  # ---------------- VPC & Internet Gateway ----------------
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-vpc" }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-igw" }]
+
+  IgwAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # ---------------- Subnets (2 AZs x 3 tiers) ----------------
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-a" }, { Key: Tier, Value: public }]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-b" }, { Key: Tier, Value: public }]
+  AppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-app-a" }, { Key: Tier, Value: app }]
+  AppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-app-b" }, { Key: Tier, Value: app }]
+  DataSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.21.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-data-a" }, { Key: Tier, Value: data }]
+  DataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.22.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-data-b" }, { Key: Tier, Value: data }]
+
+  # ---------------- NAT Gateway (single, cost-optimised) ----------------
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: IgwAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-nat-eip" }]
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-nat" }]
+
+  # ---------------- Route tables ----------------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-rt" }]
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable }
+  PublicAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable }
+
+  AppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-private-app-rt" }]
+  AppDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  AppAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppSubnetA, RouteTableId: !Ref AppRouteTable }
+  AppAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppSubnetB, RouteTableId: !Ref AppRouteTable }
+
+  DataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-private-data-rt" }]
+  DataAssocA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref DataSubnetA, RouteTableId: !Ref DataRouteTable }
+  DataAssocB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref DataSubnetB, RouteTableId: !Ref DataRouteTable }
+
+  # Free gateway endpoints keep S3/DynamoDB traffic off the NAT Gateway
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref AppRouteTable, !Ref DataRouteTable]
+  DynamoDbEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VPC
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref AppRouteTable]
+
+  # ---------------- Network ACLs (stateless second layer) ----------------
+  PublicNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-nacl" }]
+  PublicNaclInHttp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, Egress: false, CidrBlock: 0.0.0.0/0, PortRange: { From: 80, To: 80 } }
+  PublicNaclInHttps:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: false, CidrBlock: 0.0.0.0/0, PortRange: { From: 443, To: 443 } }
+  PublicNaclInVpc:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 120, Protocol: -1, RuleAction: allow, Egress: false, CidrBlock: 10.0.0.0/16 }
+  PublicNaclInEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 130, Protocol: 6, RuleAction: allow, Egress: false, CidrBlock: 0.0.0.0/0, PortRange: { From: 1024, To: 65535 } }
+  PublicNaclInEphemeralUdp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 140, Protocol: 17, RuleAction: allow, Egress: false, CidrBlock: 0.0.0.0/0, PortRange: { From: 1024, To: 65535 } }
+  PublicNaclOut:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref PublicNacl, RuleNumber: 100, Protocol: -1, RuleAction: allow, Egress: true, CidrBlock: 0.0.0.0/0 }
+  PublicNaclAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref PublicSubnetA, NetworkAclId: !Ref PublicNacl }
+  PublicNaclAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, NetworkAclId: !Ref PublicNacl }
+
+  AppNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-app-nacl" }]
+  AppNaclInVpc:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref AppNacl, RuleNumber: 100, Protocol: -1, RuleAction: allow, Egress: false, CidrBlock: 10.0.0.0/16 }
+  AppNaclInEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref AppNacl, RuleNumber: 110, Protocol: 6, RuleAction: allow, Egress: false, CidrBlock: 0.0.0.0/0, PortRange: { From: 1024, To: 65535 } }
+  AppNaclInEphemeralUdp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref AppNacl, RuleNumber: 120, Protocol: 17, RuleAction: allow, Egress: false, CidrBlock: 0.0.0.0/0, PortRange: { From: 1024, To: 65535 } }
+  AppNaclOut:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref AppNacl, RuleNumber: 100, Protocol: -1, RuleAction: allow, Egress: true, CidrBlock: 0.0.0.0/0 }
+  AppNaclAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref AppSubnetA, NetworkAclId: !Ref AppNacl }
+  AppNaclAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref AppSubnetB, NetworkAclId: !Ref AppNacl }
+
+  # Data tier: only traffic from inside the VPC, nothing to/from the internet
+  DataNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-data-nacl" }]
+  DataNaclInVpc:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref DataNacl, RuleNumber: 100, Protocol: -1, RuleAction: allow, Egress: false, CidrBlock: 10.0.0.0/16 }
+  DataNaclOutVpc:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref DataNacl, RuleNumber: 100, Protocol: -1, RuleAction: allow, Egress: true, CidrBlock: 10.0.0.0/16 }
+  DataNaclAssocA:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref DataSubnetA, NetworkAclId: !Ref DataNacl }
+  DataNaclAssocB:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref DataSubnetB, NetworkAclId: !Ref DataNacl }
+
+  # ---------------- Security groups (stateful) ----------------
+  AlbSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-alb"
+      GroupDescription: ALB - HTTP/HTTPS from the internet (CloudFront origin header enforced on listener)
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP from internet }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS from internet }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-sg-alb" }]
+  AppSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-app"
+      GroupDescription: EC2 app servers - HTTP from ALB only, SSH from admin CIDR only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSG, Description: HTTP from ALB }
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AdminCidr, Description: SSH from admin IP (Session Manager preferred) }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-sg-app" }]
+  LambdaSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-lambda"
+      GroupDescription: Lambda ENIs - no inbound, outbound only
+      VpcId: !Ref VPC
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-sg-lambda" }]
+  DbSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-db"
+      GroupDescription: RDS PostgreSQL - 5432 from app and Lambda security groups only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref AppSG, Description: PostgreSQL from EC2 app }
+        - { IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref LambdaSG, Description: PostgreSQL from Lambda }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: No outbound required }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-sg-db" }]
+  CacheSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg-cache"
+      GroupDescription: ElastiCache Redis - 6379 from app security group only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref AppSG, Description: Redis from EC2 app }
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: No outbound required }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-sg-cache" }]
+
+  # ---------------- VPC Flow Logs ----------------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/${ProjectName}/vpc-flow-logs"
+      RetentionInDays: 14
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-vpc-flowlogs-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" } }
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogGroups, logs:DescribeLogStreams]
+                Resource: !GetAtt FlowLogGroup.Arn
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref VPC
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-vpc-flowlog" }]
+
+Outputs:
+  VpcId: { Value: !Ref VPC, Export: { Name: !Sub "${ProjectName}-VpcId" } }
+  PublicSubnetA: { Value: !Ref PublicSubnetA, Export: { Name: !Sub "${ProjectName}-PublicSubnetA" } }
+  PublicSubnetB: { Value: !Ref PublicSubnetB, Export: { Name: !Sub "${ProjectName}-PublicSubnetB" } }
+  AppSubnetA: { Value: !Ref AppSubnetA, Export: { Name: !Sub "${ProjectName}-AppSubnetA" } }
+  AppSubnetB: { Value: !Ref AppSubnetB, Export: { Name: !Sub "${ProjectName}-AppSubnetB" } }
+  DataSubnetA: { Value: !Ref DataSubnetA, Export: { Name: !Sub "${ProjectName}-DataSubnetA" } }
+  DataSubnetB: { Value: !Ref DataSubnetB, Export: { Name: !Sub "${ProjectName}-DataSubnetB" } }
+  AlbSG: { Value: !Ref AlbSG, Export: { Name: !Sub "${ProjectName}-AlbSG" } }
+  AppSG: { Value: !Ref AppSG, Export: { Name: !Sub "${ProjectName}-AppSG" } }
+  LambdaSG: { Value: !Ref LambdaSG, Export: { Name: !Sub "${ProjectName}-LambdaSG" } }
+  DbSG: { Value: !Ref DbSG, Export: { Name: !Sub "${ProjectName}-DbSG" } }
+  CacheSG: { Value: !Ref CacheSG, Export: { Name: !Sub "${ProjectName}-CacheSG" } }
+  NatGatewayId: { Value: !Ref NatGateway }
+  NatPublicIp: { Value: !Ref NatEip, Description: Outbound IP of the private subnets }

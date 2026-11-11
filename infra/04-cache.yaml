@@ -1,0 +1,46 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SATC 04 - Caching layer. ElastiCache for Redis (OSS) in the private data subnets with
+  encryption at rest (KMS) and in transit (TLS). Used for sessions (TTL 3600 s), product
+  catalogue and API response caching. Optional stack - the app falls back to DynamoDB if absent.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: satc
+  CacheNodeType:
+    Type: String
+    Default: cache.t3.micro
+    AllowedValues: [cache.t3.micro, cache.t4g.micro]
+
+Resources:
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      CacheSubnetGroupName: !Sub "${ProjectName}-cache-subnets"
+      Description: Private data subnets
+      SubnetIds:
+        - !ImportValue { "Fn::Sub": "${ProjectName}-DataSubnetA" }
+        - !ImportValue { "Fn::Sub": "${ProjectName}-DataSubnetB" }
+
+  Redis:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupId: !Sub "${ProjectName}-redis"
+      ReplicationGroupDescription: SATC session store and catalogue cache
+      Engine: redis
+      CacheNodeType: !Ref CacheNodeType
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      SecurityGroupIds: [!ImportValue { "Fn::Sub": "${ProjectName}-CacheSG" }]
+      AtRestEncryptionEnabled: true
+      KmsKeyId: !ImportValue { "Fn::Sub": "${ProjectName}-DataKeyId" }
+      TransitEncryptionEnabled: true
+      SnapshotRetentionLimit: 1
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-redis" }]
+
+Outputs:
+  RedisEndpoint:
+    Value: !GetAtt Redis.PrimaryEndPoint.Address
+    Export: { Name: !Sub "${ProjectName}-RedisEndpoint" }

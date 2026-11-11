@@ -1,0 +1,184 @@
+{
+ "satc-inventory": [
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "POT-001"
+     },
+     "centre_id": {
+      "S": "BW-GAB"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "POT-002"
+     },
+     "centre_id": {
+      "S": "BW-GAB"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "TEX-001"
+     },
+     "centre_id": {
+      "S": "ZA-JHB"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "TEX-002"
+     },
+     "centre_id": {
+      "S": "ZW-BUL"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "LEA-001"
+     },
+     "centre_id": {
+      "S": "NA-WDH"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "LEA-002"
+     },
+     "centre_id": {
+      "S": "BW-MAU"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "WOD-001"
+     },
+     "centre_id": {
+      "S": "ZW-HRE"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "WOD-002"
+     },
+     "centre_id": {
+      "S": "ZW-HRE"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "SKN-001"
+     },
+     "centre_id": {
+      "S": "NA-WDH"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "SKN-002"
+     },
+     "centre_id": {
+      "S": "NA-WDH"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "JEW-001"
+     },
+     "centre_id": {
+      "S": "ZA-DBN"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "JEW-002"
+     },
+     "centre_id": {
+      "S": "NA-SWA"
+     },
+     "stock": {
+      "N": "50"
+     }
+    }
+   }
+  }
+ ]
+}

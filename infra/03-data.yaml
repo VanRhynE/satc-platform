@@ -1,0 +1,220 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SATC 03 - Data layer. RDS PostgreSQL (Multi-AZ, KMS-encrypted, 35-day automated backups,
+  Secrets Manager-generated password, read replica), DynamoDB catalogue and inventory tables
+  (on-demand, PITR, KMS), and the versioned, KMS-encrypted S3 product-media bucket.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: satc
+  DBInstanceClass:
+    Type: String
+    Default: db.t3.micro
+    AllowedValues: [db.t3.micro, db.t4g.micro, db.t3.small]
+  DBEngineVersion:
+    Type: String
+    Default: "16"
+    Description: PostgreSQL major version (RDS picks the default minor version).
+  MultiAZ:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Synchronous standby in a second AZ. Set false only if your account plan rejects it.
+  CreateReadReplica:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+  BackupRetentionDays:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 35
+    Description: Automated backup retention. Production value is 35; the AWS Free plan caps it, so the lab uses 1.
+
+Conditions:
+  IsMultiAZ: !Equals [!Ref MultiAZ, "true"]
+  WantReplica: !Equals [!Ref CreateReadReplica, "true"]
+
+Resources:
+  # Master credentials generated and stored in Secrets Manager (KMS-encrypted).
+  # RDS-managed passwords (ManageMasterUserPassword) cannot be combined with PostgreSQL read replicas,
+  # so the secret is created here and injected with a dynamic reference - it never appears in the template.
+  DBSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${ProjectName}/rds/master"
+      Description: SATC PostgreSQL master credentials
+      KmsKeyId: !ImportValue { "Fn::Sub": "${ProjectName}-DataKeyArn" }
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"satcadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludeCharacters: "\"@/\\' `"
+  DBSecretAttachment:
+    Type: AWS::SecretsManager::SecretTargetAttachment
+    Properties:
+      SecretId: !Ref DBSecret
+      TargetId: !Ref Database
+      TargetType: AWS::RDS::DBInstance
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub "${ProjectName}-db-subnets"
+      DBSubnetGroupDescription: Private data subnets in two AZs
+      SubnetIds:
+        - !ImportValue { "Fn::Sub": "${ProjectName}-DataSubnetA" }
+        - !ImportValue { "Fn::Sub": "${ProjectName}-DataSubnetB" }
+
+  DBParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub "${ProjectName}-pg16"
+      Description: SATC PostgreSQL 16 - TLS enforced, slow-query and connection logging
+      Family: postgres16
+      Parameters:
+        rds.force_ssl: "1"
+        log_min_duration_statement: "500"
+        log_connections: "1"
+        log_disconnections: "1"
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-postgres"
+      DBName: satc
+      Engine: postgres
+      EngineVersion: !Ref DBEngineVersion
+      DBInstanceClass: !Ref DBInstanceClass
+      AllocatedStorage: "20"
+      MaxAllocatedStorage: 50
+      StorageType: gp3
+      StorageEncrypted: true
+      KmsKeyId: !ImportValue { "Fn::Sub": "${ProjectName}-DataKeyArn" }
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DBSecret}:SecretString:password}}"
+      MultiAZ: !If [IsMultiAZ, true, false]
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups: [!ImportValue { "Fn::Sub": "${ProjectName}-DbSG" }]
+      DBParameterGroupName: !Ref DBParameterGroup
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      PreferredBackupWindow: "00:00-01:00"
+      PreferredMaintenanceWindow: "sun:02:00-sun:03:00"
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+      AutoMinorVersionUpgrade: true
+      EnableCloudwatchLogsExports: [postgresql]
+      MonitoringInterval: 60
+      MonitoringRoleArn: !ImportValue { "Fn::Sub": "${ProjectName}-RDSRoleArn" }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-postgres" }, { Key: DataClass, Value: confidential }]
+
+  ReadReplica:
+    Type: AWS::RDS::DBInstance
+    Condition: WantReplica
+    DeletionPolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub "${ProjectName}-postgres-replica"
+      SourceDBInstanceIdentifier: !Ref Database
+      DBInstanceClass: !Ref DBInstanceClass
+      PubliclyAccessible: false
+      VPCSecurityGroups: [!ImportValue { "Fn::Sub": "${ProjectName}-DbSG" }]
+      DBParameterGroupName: !Ref DBParameterGroup
+      MonitoringInterval: 60
+      MonitoringRoleArn: !ImportValue { "Fn::Sub": "${ProjectName}-RDSRoleArn" }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-postgres-replica" }]
+
+  # ---------------- DynamoDB ----------------
+  CatalogueTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-catalogue"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: product_id, AttributeType: S }
+        - { AttributeName: category, AttributeType: S }
+      KeySchema: [{ AttributeName: product_id, KeyType: HASH }]
+      GlobalSecondaryIndexes:
+        - IndexName: by-category
+          KeySchema: [{ AttributeName: category, KeyType: HASH }, { AttributeName: product_id, KeyType: RANGE }]
+          Projection: { ProjectionType: ALL }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !ImportValue { "Fn::Sub": "${ProjectName}-DataKeyArn" }
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-inventory"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: product_id, AttributeType: S }
+        - { AttributeName: centre_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: product_id, KeyType: HASH }
+        - { AttributeName: centre_id, KeyType: RANGE }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification:
+        SSEEnabled: true
+        SSEType: KMS
+        KMSMasterKeyId: !ImportValue { "Fn::Sub": "${ProjectName}-DataKeyArn" }
+
+  # ---------------- S3 product media ----------------
+  MediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-media-${AWS::AccountId}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !ImportValue { "Fn::Sub": "${ProjectName}-DataKeyArn" }
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      LifecycleConfiguration:
+        Rules:
+          - Id: tier-down-old-media
+            Status: Enabled
+            Transitions:
+              - { StorageClass: STANDARD_IA, TransitionInDays: 30 }
+              - { StorageClass: GLACIER, TransitionInDays: 90 }
+            NoncurrentVersionExpiration: { NoncurrentDays: 60 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 }
+  MediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt MediaBucket.Arn, !Sub "${MediaBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+          - Sid: DataResidencyDenyOtherRegions
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${MediaBucket.Arn}/*"
+            Condition: { StringNotEquals: { "aws:RequestedRegion": !Ref "AWS::Region" } }
+
+Outputs:
+  DBEndpoint: { Value: !GetAtt Database.Endpoint.Address, Export: { Name: !Sub "${ProjectName}-DBEndpoint" } }
+  DBInstanceId: { Value: !Ref Database, Export: { Name: !Sub "${ProjectName}-DBInstanceId" } }
+  DBSecretArn: { Value: !Ref DBSecret, Export: { Name: !Sub "${ProjectName}-DBSecretArn" } }
+  ReplicaEndpoint:
+    Condition: WantReplica
+    Value: !GetAtt ReadReplica.Endpoint.Address
+    Export: { Name: !Sub "${ProjectName}-ReplicaEndpoint" }
+  CatalogueTableName: { Value: !Ref CatalogueTable, Export: { Name: !Sub "${ProjectName}-CatalogueTable" } }
+  InventoryTableName: { Value: !Ref InventoryTable, Export: { Name: !Sub "${ProjectName}-InventoryTable" } }
+  MediaBucketName: { Value: !Ref MediaBucket, Export: { Name: !Sub "${ProjectName}-MediaBucket" } }

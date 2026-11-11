@@ -1,0 +1,396 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SATC 02 - Security and governance. KMS customer-managed key (AES-256), least-privilege IAM
+  roles (EC2Role, LambdaRole, RDSRole), CloudTrail with log-file
+  validation, AWS Config recorder with managed compliance rules, and a
+  regional AWS WAF web ACL (OWASP Top 10, SQL injection, known bad inputs, IP reputation, rate
+  limiting) that the app stack attaches to the Application Load Balancer and the API Gateway stage.
+  Region-agnostic: deployed in the account's home Region (eu-north-1 for this project).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: satc
+  RateLimitPer5Min:
+    Type: Number
+    Default: 2000
+    Description: Maximum requests per client IP in any 5-minute window before WAF blocks it.
+  RateLimitAction:
+    Type: String
+    Default: Block
+    AllowedValues: [Block, Count]
+    Description: Set to Count temporarily while running the JMeter load test from a single IP, then back to Block.
+
+Conditions:
+  RateLimitBlocks: !Equals [!Ref RateLimitAction, Block]
+
+Resources:
+  # ---------------- KMS customer-managed key ----------------
+  DataKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: SATC customer-managed key for RDS, S3, DynamoDB, SQS, Secrets, ElastiCache and logs
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: CloudTrailEncryptLogs
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: [kms:GenerateDataKey*, kms:DescribeKey]
+            Resource: "*"
+            Condition:
+              StringLike:
+                "kms:EncryptionContext:aws:cloudtrail:arn": !Sub "arn:${AWS::Partition}:cloudtrail:*:${AWS::AccountId}:trail/*"
+          - Sid: CloudWatchLogsEncryption
+            Effect: Allow
+            Principal: { Service: !Sub "logs.${AWS::Region}.amazonaws.com" }
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: "*"
+            Condition:
+              ArnLike:
+                "kms:EncryptionContext:aws:logs:arn": !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+          - Sid: CloudFrontReadKmsObjects
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey*]
+            Resource: "*"
+            Condition:
+              StringLike:
+                "AWS:SourceArn": !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*"
+  DataKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${ProjectName}-data"
+      TargetKeyId: !Ref DataKey
+
+  # ---------------- IAM: workload roles (least privilege) ----------------
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-EC2Role"
+      Description: App servers - CloudWatch logs/metrics, SSM, read own S3 buckets, DynamoDB tables, RDS secret
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
+      Policies:
+        - PolicyName: satc-app-data-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadProjectBuckets
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion, s3:ListBucket]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-*-${AWS::AccountId}"
+                  - !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-*-${AWS::AccountId}/*"
+              - Sid: WriteProductMedia
+                Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-media-${AWS::AccountId}/*"
+              - Sid: DynamoDbTables
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:BatchGetItem, dynamodb:Query, dynamodb:Scan, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DescribeTable]
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-*"
+              - Sid: ReadDatabaseSecret
+                Effect: Allow
+                Action: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret]
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProjectName}/rds/*"
+              - Sid: UseProjectKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey, kms:DescribeKey]
+                Resource: !GetAtt DataKey.Arn
+              - Sid: PublishAppMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition: { StringEquals: { "cloudwatch:namespace": "SATC/App" } }
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${ProjectName}-EC2InstanceProfile"
+      Roles: [!Ref EC2Role]
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-LambdaRole"
+      Description: Order-processing Lambdas - DynamoDB, SQS, S3 media read, CloudWatch, X-Ray, VPC ENIs
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AWSXRayDaemonWriteAccess"
+      Policies:
+        - PolicyName: satc-order-processing
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DynamoDbTables
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:UpdateItem, dynamodb:PutItem]
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-*"
+              - Sid: OrderQueues
+                Effect: Allow
+                Action: [sqs:SendMessage, sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility]
+                Resource: !Sub "arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:${ProjectName}-*"
+              - Sid: ReadProductMedia
+                Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-media-${AWS::AccountId}/*"
+              - Sid: UseProjectKey
+                Effect: Allow
+                Action: [kms:Decrypt, kms:GenerateDataKey, kms:DescribeKey]
+                Resource: !GetAtt DataKey.Arn
+
+  RDSRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-RDSRole"
+      Description: RDS Enhanced Monitoring role (RDS uses the KMS key through key-policy grants)
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: monitoring.rds.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole"
+
+  # ---------------- Audit bucket (CloudTrail + Config) ----------------
+  AuditBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-audit-${AWS::AccountId}"
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      OwnershipControls: { Rules: [{ ObjectOwnership: BucketOwnerEnforced }] }
+      LifecycleConfiguration:
+        Rules:
+          - { Id: archive-audit-logs, Status: Enabled, Transitions: [{ StorageClass: GLACIER, TransitionInDays: 90 }], NoncurrentVersionExpiration: { NoncurrentDays: 30 } }
+  AuditBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AuditBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt AuditBucket.Arn, !Sub "${AuditBucket.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt AuditBucket.Arn
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub "${AuditBucket.Arn}/cloudtrail/AWSLogs/${AWS::AccountId}/*"
+            Condition: { StringEquals: { "s3:x-amz-acl": bucket-owner-full-control } }
+          - Sid: ConfigAclCheck
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: [s3:GetBucketAcl, s3:ListBucket]
+            Resource: !GetAtt AuditBucket.Arn
+          - Sid: ConfigWrite
+            Effect: Allow
+            Principal: { Service: config.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub "${AuditBucket.Arn}/config/AWSLogs/${AWS::AccountId}/Config/*"
+            Condition: { StringEquals: { "s3:x-amz-acl": bucket-owner-full-control } }
+
+  # ---------------- CloudTrail ----------------
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: AuditBucketPolicy
+    Properties:
+      TrailName: !Sub "${ProjectName}-audit-trail"
+      S3BucketName: !Ref AuditBucket
+      S3KeyPrefix: cloudtrail
+      IsLogging: true
+      IsMultiRegionTrail: false
+      IncludeGlobalServiceEvents: false
+      EnableLogFileValidation: true
+      KMSKeyId: !GetAtt DataKey.Arn
+
+  # ---------------- AWS Config ----------------
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-ConfigRole"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: config.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns: [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWS_ConfigRole"]
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Properties:
+      Name: !Sub "${ProjectName}-recorder"
+      RoleARN: !GetAtt ConfigRole.Arn
+      RecordingGroup: { AllSupported: true, IncludeGlobalResourceTypes: true }
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    DependsOn: AuditBucketPolicy
+    Properties:
+      Name: !Sub "${ProjectName}-delivery"
+      S3BucketName: !Ref AuditBucket
+      S3KeyPrefix: config
+      ConfigSnapshotDeliveryProperties: { DeliveryFrequency: TwentyFour_Hours }
+
+  RuleS3PublicRead:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: s3-bucket-public-read-prohibited
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED }
+  RuleS3Versioning:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: s3-bucket-versioning-enabled
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_VERSIONING_ENABLED }
+  RuleS3Ssl:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: s3-bucket-ssl-requests-only
+      Source: { Owner: AWS, SourceIdentifier: S3_BUCKET_SSL_REQUESTS_ONLY }
+  RuleEbsEncrypted:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: encrypted-volumes
+      Source: { Owner: AWS, SourceIdentifier: ENCRYPTED_VOLUMES }
+  RuleRdsEncrypted:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: rds-storage-encrypted
+      Source: { Owner: AWS, SourceIdentifier: RDS_STORAGE_ENCRYPTED }
+  RuleRdsMultiAz:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: rds-multi-az-support
+      Source: { Owner: AWS, SourceIdentifier: RDS_MULTI_AZ_SUPPORT }
+  RuleRdsPublic:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: rds-instance-public-access-check
+      Source: { Owner: AWS, SourceIdentifier: RDS_INSTANCE_PUBLIC_ACCESS_CHECK }
+  RuleSshRestricted:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: restricted-ssh
+      Source: { Owner: AWS, SourceIdentifier: INCOMING_SSH_DISABLED }
+  RuleCloudTrail:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: cloudtrail-enabled
+      Source: { Owner: AWS, SourceIdentifier: CLOUD_TRAIL_ENABLED }
+  RuleFlowLogs:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: vpc-flow-logs-enabled
+      Source: { Owner: AWS, SourceIdentifier: VPC_FLOW_LOGS_ENABLED }
+  RuleDynamoPitr:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: dynamodb-pitr-enabled
+      Source: { Owner: AWS, SourceIdentifier: DYNAMODB_PITR_ENABLED }
+  RuleIamUserMfa:
+    Type: AWS::Config::ConfigRule
+    DependsOn: [ConfigRecorder, ConfigDeliveryChannel]
+    Properties:
+      ConfigRuleName: iam-user-mfa-enabled
+      Source: { Owner: AWS, SourceIdentifier: IAM_USER_MFA_ENABLED }
+
+  # ---------------- AWS WAF (regional: attached to ALB + API Gateway) ----------------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub "${ProjectName}-waf"
+      Scope: REGIONAL
+      Description: OWASP Top 10, SQLi, known bad inputs, IP reputation and per-IP rate limiting
+      DefaultAction: { Allow: {} }
+      VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: !Sub "${ProjectName}-waf" }
+      Rules:
+        - Name: RateLimitPerIP
+          Priority: 0
+          Action: !If [RateLimitBlocks, { Block: {} }, { Count: {} }]
+          # Traffic reaches the ALB/API Gateway through CloudFront, so the real client IP is taken from
+          # the X-Forwarded-For header that CloudFront adds (rate limiting by source IP would only see CloudFront).
+          Statement:
+            RateBasedStatement:
+              Limit: !Ref RateLimitPer5Min
+              EvaluationWindowSec: 300
+              AggregateKeyType: FORWARDED_IP
+              ForwardedIPConfig: { HeaderName: X-Forwarded-For, FallbackBehavior: MATCH }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: RateLimitPerIP }
+        - Name: AWS-AmazonIpReputationList
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesAmazonIpReputationList } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: IpReputation }
+        - Name: AWS-CommonRuleSet-OWASP
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesCommonRuleSet } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: CommonRuleSet }
+        - Name: AWS-KnownBadInputs
+          Priority: 3
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: KnownBadInputs }
+        - Name: AWS-SQLInjection
+          Priority: 4
+          OverrideAction: { None: {} }
+          Statement: { ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesSQLiRuleSet } }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: SQLInjection }
+  WafLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "aws-waf-logs-${ProjectName}"
+      RetentionInDays: 14
+  WafLogging:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Properties:
+      ResourceArn: !GetAtt WebAcl.Arn
+      LogDestinationConfigs: [!GetAtt WafLogGroup.Arn]
+
+Outputs:
+  DataKeyArn: { Value: !GetAtt DataKey.Arn, Export: { Name: !Sub "${ProjectName}-DataKeyArn" } }
+  DataKeyId: { Value: !Ref DataKey, Export: { Name: !Sub "${ProjectName}-DataKeyId" } }
+  EC2RoleArn: { Value: !GetAtt EC2Role.Arn, Export: { Name: !Sub "${ProjectName}-EC2RoleArn" } }
+  EC2InstanceProfileArn: { Value: !GetAtt EC2InstanceProfile.Arn, Export: { Name: !Sub "${ProjectName}-EC2InstanceProfileArn" } }
+  LambdaRoleArn: { Value: !GetAtt LambdaRole.Arn, Export: { Name: !Sub "${ProjectName}-LambdaRoleArn" } }
+  RDSRoleArn: { Value: !GetAtt RDSRole.Arn, Export: { Name: !Sub "${ProjectName}-RDSRoleArn" } }
+  WebAclArn: { Value: !GetAtt WebAcl.Arn, Export: { Name: !Sub "${ProjectName}-WebAclArn" } }
+  AuditBucketName: { Value: !Ref AuditBucket }

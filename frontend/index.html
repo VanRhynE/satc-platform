@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1F3A5F">
+<title>Savanna Artisan Trading Cooperative</title>
+<link rel="manifest" href="manifest.json">
+<style>
+  :root { --navy:#1F3A5F; --teal:#2E7D6B; --sand:#F6F1E7; --ink:#222; --muted:#6b6b6b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--sand); color: var(--ink); }
+  header { background: var(--navy); color:#fff; padding: 20px 24px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; }
+  header h1 { margin:0; font-size:1.3rem; letter-spacing:.3px; }
+  header small { color:#cfd8e3; }
+  .status { display:flex; gap:8px; flex-wrap:wrap; }
+  .pill { font-size:.75rem; padding:4px 10px; border-radius:999px; background:#2b4a70; }
+  .pill.ok { background: var(--teal); } .pill.bad { background:#a33; }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+  .filters { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px; }
+  .filters button { border:1px solid var(--navy); background:#fff; color:var(--navy); padding:6px 14px; border-radius:999px; cursor:pointer; }
+  .filters button.active { background: var(--navy); color:#fff; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(230px,1fr)); gap:16px; }
+  .card { background:#fff; border-radius:12px; padding:16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); display:flex; flex-direction:column; gap:6px; }
+  .card .cat { text-transform:uppercase; font-size:.7rem; color: var(--teal); font-weight:700; letter-spacing:.8px; }
+  .card h3 { margin:0; font-size:1rem; }
+  .card .meta { color: var(--muted); font-size:.85rem; }
+  .card .price { font-weight:700; font-size:1.1rem; margin-top:auto; }
+  .card button { margin-top:8px; background: var(--teal); color:#fff; border:0; padding:8px; border-radius:8px; cursor:pointer; }
+  #log { margin-top:24px; background:#fff; border-radius:12px; padding:16px; font-family: ui-monospace, Consolas, monospace; font-size:.8rem; white-space:pre-wrap; max-height:260px; overflow:auto; }
+  footer { text-align:center; color: var(--muted); font-size:.8rem; padding: 24px; }
+</style>
+</head>
+<body>
+<header>
+  <div><h1>Savanna Artisan Trading Cooperative</h1><small>Handcrafted in Botswana, South Africa, Zimbabwe &amp; Namibia</small></div>
+  <div class="status">
+    <span class="pill" id="s-app">EC2 app: …</span>
+    <span class="pill" id="s-api">Lambda API: …</span>
+    <span class="pill" id="s-cache">Cache: …</span>
+  </div>
+</header>
+<main>
+  <div class="filters" id="filters"></div>
+  <div class="grid" id="grid"><p>Loading catalogue…</p></div>
+  <div id="log"></div>
+</main>
+<footer>Served by Amazon CloudFront · S3 (static) · ALB → EC2 Auto Scaling (/app) · API Gateway → Lambda (/api)</footer>
+<script>
+  const log = (m) => { const el = document.getElementById('log'); el.textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + el.textContent; };
+  const pill = (id, text, ok) => { const el = document.getElementById(id); el.textContent = text; el.className = 'pill ' + (ok ? 'ok' : 'bad'); };
+  let products = [], active = 'all';
+
+  async function health() {
+    try { const h = await (await fetch('/app/health')).json(); pill('s-app', 'EC2 ' + h.instance_id + ' (' + h.az + ') v' + h.version, true); log('App health: ' + JSON.stringify(h)); }
+    catch (e) { pill('s-app', 'EC2 app: down', false); }
+    try { const a = await (await fetch('/api/health')).json(); pill('s-api', 'Lambda API: ' + a.status, a.status === 'ok'); }
+    catch (e) { pill('s-api', 'Lambda API: down', false); }
+  }
+
+  function render() {
+    const cats = ['all', ...new Set(products.map(p => p.category))];
+    document.getElementById('filters').innerHTML = cats.map(c => '<button class="' + (c === active ? 'active' : '') + '" data-c="' + c + '">' + c + '</button>').join('');
+    document.querySelectorAll('.filters button').forEach(b => b.onclick = () => { active = b.dataset.c; render(); });
+    const list = products.filter(p => active === 'all' || p.category === active);
+    document.getElementById('grid').innerHTML = list.map(p =>
+      '<div class="card"><span class="cat">' + p.category + '</span><h3>' + p.name + '</h3>' +
+      '<span class="meta">Centre ' + p.centre_id + ' · ' + p.stock + ' in stock</span>' +
+      '<span class="price">USD ' + Number(p.price_usd).toFixed(2) + '</span>' +
+      '<button data-id="' + p.product_id + '" data-price="' + p.price_usd + '">Order 1 (demo)</button></div>').join('') || '<p>No products yet - seed the DynamoDB tables.</p>';
+    document.querySelectorAll('.card button').forEach(b => b.onclick = () => order(b.dataset.id, Number(b.dataset.price)));
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('/app/products');
+      pill('s-cache', 'Cache: ' + (res.headers.get('X-App-Cache') || 'n/a'), true);
+      products = (await res.json()).products || []; render();
+      log('Loaded ' + products.length + ' products from DynamoDB');
+    } catch (e) { document.getElementById('grid').innerHTML = '<p>Could not load products.</p>'; }
+  }
+
+  async function order(id, price) {
+    const res = await fetch('/app/orders', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ customer_email: 'demo@satc.example', currency: 'USD', items: [{ product_id: id, qty: 1, unit_price: price }] }) });
+    log('POST /app/orders → ' + res.status + ' ' + await res.text());
+  }
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  health(); load();
+</script>
+</body>
+</html>

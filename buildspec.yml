@@ -1,0 +1,42 @@
+version: 0.2
+
+env:
+  variables:
+    NODE_ENV: test
+
+phases:
+  install:
+    runtime-versions:
+      nodejs: 20
+    commands:
+      - cd app && npm ci --no-audit --no-fund && cd ..
+  pre_build:
+    commands:
+      - echo "== Code quality (ESLint) =="
+      - cd app && npm run lint && cd ..
+      - echo "== Security audit of dependencies (fail on critical) =="
+      - cd app && npm audit --omit=dev --audit-level=critical && cd ..
+  build:
+    commands:
+      - echo "== Unit tests =="
+      - cd app && node --test --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=../reports/junit.xml && cd ..
+      - echo "== Package production artefact (no dev dependencies) =="
+      - cd app && rm -rf node_modules && npm ci --omit=dev --no-audit --no-fund && cd ..
+      - echo "$CODEBUILD_RESOLVED_SOURCE_VERSION" | cut -c1-7 > app/VERSION
+  post_build:
+    commands:
+      - chmod +x scripts/*.sh
+      - echo "Build completed for commit $(cat app/VERSION)"
+
+reports:
+  unit-tests:
+    files: [junit.xml]
+    base-directory: reports
+    file-format: JUNITXML
+
+artifacts:
+  files:
+    - appspec.yml
+    - scripts/**/*
+    - app/**/*
+  discard-paths: no

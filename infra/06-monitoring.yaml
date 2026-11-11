@@ -1,0 +1,327 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  SATC 06 - Monitoring and observability. SNS alert topic, CloudWatch alarms (CPU, memory, disk,
+  latency > 1 s, 5xx error rate > 1%, RDS CPU > 80%, DLQ messages, Lambda errors, unhealthy hosts),
+  KPI dashboard, CloudWatch Logs Insights saved queries and an X-Ray group for faulted traces.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: satc
+  AlertEmail:
+    Type: String
+    Description: Email address for alarm notifications (confirm the subscription email AWS sends).
+  WebAclName:
+    Type: String
+    Default: satc-waf
+
+Resources:
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-alerts"
+      DisplayName: SATC Alerts
+      Subscription: [{ Protocol: email, Endpoint: !Ref AlertEmail }]
+
+  # ---------------- EC2 / Auto Scaling ----------------
+  AsgHighCpu:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-asg-cpu-high"
+      AlarmDescription: App fleet average CPU above 80% for 10 minutes (scaling target is 70%)
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: AutoScalingGroupName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-AsgName" } }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      OKActions: [!Ref AlertTopic]
+  AsgHighMemory:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-asg-memory-high"
+      AlarmDescription: App fleet memory above 80% (CloudWatch agent metric)
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions: [{ Name: AutoScalingGroupName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-AsgName" } }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  AsgHighDisk:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-asg-disk-high"
+      AlarmDescription: Root volume usage above 80% (CloudWatch agent metric)
+      Namespace: CWAgent
+      MetricName: disk_used_percent
+      Dimensions: [{ Name: AutoScalingGroupName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-AsgName" } }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # ---------------- ALB ----------------
+  AlbHighLatency:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-alb-latency-high"
+      AlarmDescription: Average target response time above 1 second for 3 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: TargetResponseTime
+      Dimensions: [{ Name: LoadBalancer, Value: !ImportValue { "Fn::Sub": "${ProjectName}-AlbFullName" } }]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  AlbErrorRate:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-alb-5xx-rate-high"
+      AlarmDescription: More than 1% of requests returned 5xx (used as CodeDeploy rollback trigger)
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: HTTPCode_Target_5XX_Count
+              Dimensions: [{ Name: LoadBalancer, Value: !ImportValue { "Fn::Sub": "${ProjectName}-AlbFullName" } }]
+            Period: 60
+            Stat: Sum
+        - Id: requests
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/ApplicationELB
+              MetricName: RequestCount
+              Dimensions: [{ Name: LoadBalancer, Value: !ImportValue { "Fn::Sub": "${ProjectName}-AlbFullName" } }]
+            Period: 60
+            Stat: Sum
+        - Id: errorRate
+          Label: 5xx error rate (%)
+          Expression: "IF(requests > 0, 100 * FILL(errors, 0) / requests, 0)"
+          ReturnData: true
+  AlbUnhealthyHosts:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-alb-unhealthy-hosts"
+      AlarmDescription: At least one target failing health checks
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: LoadBalancer, Value: !ImportValue { "Fn::Sub": "${ProjectName}-AlbFullName" } }
+        - { Name: TargetGroup, Value: !ImportValue { "Fn::Sub": "${ProjectName}-TgFullName" } }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # ---------------- RDS ----------------
+  RdsHighCpu:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-rds-cpu-high"
+      AlarmDescription: RDS primary CPU above 80%
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: DBInstanceIdentifier, Value: !ImportValue { "Fn::Sub": "${ProjectName}-DBInstanceId" } }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  RdsLowStorage:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-rds-storage-low"
+      AlarmDescription: RDS free storage below 2 GB
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions: [{ Name: DBInstanceIdentifier, Value: !ImportValue { "Fn::Sub": "${ProjectName}-DBInstanceId" } }]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2000000000
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # ---------------- Serverless ----------------
+  DlqNotEmpty:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-orders-dlq-not-empty"
+      AlarmDescription: Orders failed fulfilment 3 times and landed in the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-OrderDlq" } }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  LambdaErrors:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-order-api-errors"
+      AlarmDescription: Order API Lambda raised errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-OrderApiFn" } }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  ApiErrorRate:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-api-5xx-rate-high"
+      AlarmDescription: API Gateway 5xx error rate above 1%
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - { Name: ApiName, Value: !ImportValue { "Fn::Sub": "${ProjectName}-ApiName" } }
+        - { Name: Stage, Value: prod }
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0.01
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+
+  # ---------------- Dashboard ----------------
+  KpiDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${ProjectName}-operations"
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {"type":"text","x":0,"y":0,"width":24,"height":2,"properties":{"markdown":"# SATC e-commerce platform - operations dashboard\nTraffic, latency, errors, capacity, database, serverless order pipeline and security. Cost is tracked in AWS Budgets and Cost Explorer."}},
+              {"type":"metric","x":0,"y":2,"width":8,"height":6,"properties":{"title":"ALB requests","region":"${AWS::Region}","stat":"Sum","period":60,"metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${Alb}"]]}},
+              {"type":"metric","x":8,"y":2,"width":8,"height":6,"properties":{"title":"Latency (s) - p50 / p95","region":"${AWS::Region}","period":60,"metrics":[["AWS/ApplicationELB","TargetResponseTime","LoadBalancer","${Alb}",{"stat":"p50"}],["...",{"stat":"p95"}]],"annotations":{"horizontal":[{"label":"1 s SLO","value":1}]}}},
+              {"type":"metric","x":16,"y":2,"width":8,"height":6,"properties":{"title":"5xx error rate (%)","region":"${AWS::Region}","period":60,"metrics":[[{"expression":"IF(r>0,100*FILL(e,0)/r,0)","label":"error %","id":"rate"}],["AWS/ApplicationELB","HTTPCode_Target_5XX_Count","LoadBalancer","${Alb}",{"id":"e","stat":"Sum","visible":false}],[".","RequestCount",".",".",{"id":"r","stat":"Sum","visible":false}]],"annotations":{"horizontal":[{"label":"1% threshold","value":1}]}}},
+              {"type":"metric","x":0,"y":8,"width":8,"height":6,"properties":{"title":"App fleet CPU / memory / disk (%)","region":"${AWS::Region}","period":300,"stat":"Average","metrics":[["AWS/EC2","CPUUtilization","AutoScalingGroupName","${Asg}"],["CWAgent","mem_used_percent","AutoScalingGroupName","${Asg}"],["CWAgent","disk_used_percent","AutoScalingGroupName","${Asg}"]],"annotations":{"horizontal":[{"label":"Scale-out target 70%","value":70}]}}},
+              {"type":"metric","x":8,"y":8,"width":8,"height":6,"properties":{"title":"Healthy / in-service instances","region":"${AWS::Region}","period":60,"stat":"Average","metrics":[["AWS/ApplicationELB","HealthyHostCount","TargetGroup","${Tg}","LoadBalancer","${Alb}"],["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","${Asg}"]]}},
+              {"type":"metric","x":16,"y":8,"width":8,"height":6,"properties":{"title":"App custom metrics (SATC/App)","region":"${AWS::Region}","period":60,"stat":"Sum","metrics":[["SATC/App","Requests","Environment","production"],[".","OrdersCreated",".","."],[".","CacheHits",".","."],[".","AvgLatency",".",".",{"stat":"Average","yAxis":"right"}]]}},
+              {"type":"metric","x":0,"y":14,"width":8,"height":6,"properties":{"title":"RDS CPU (%) and connections","region":"${AWS::Region}","period":60,"stat":"Average","metrics":[["AWS/RDS","CPUUtilization","DBInstanceIdentifier","${Db}"],[".","DatabaseConnections",".",".",{"yAxis":"right"}]],"annotations":{"horizontal":[{"label":"80%","value":80}]}}},
+              {"type":"metric","x":8,"y":14,"width":8,"height":6,"properties":{"title":"RDS read / write latency (s)","region":"${AWS::Region}","period":60,"stat":"Average","metrics":[["AWS/RDS","ReadLatency","DBInstanceIdentifier","${Db}"],[".","WriteLatency",".","."]]}},
+              {"type":"metric","x":16,"y":14,"width":8,"height":6,"properties":{"title":"Orders pipeline - Lambda","region":"${AWS::Region}","period":60,"stat":"Sum","metrics":[["AWS/Lambda","Invocations","FunctionName","${OrderFn}"],[".","Errors",".","."],[".","Duration",".",".",{"stat":"p95","yAxis":"right"}],["SATC/Orders","OrdersPlaced","Environment","production"]]}},
+              {"type":"metric","x":0,"y":20,"width":8,"height":6,"properties":{"title":"SQS orders queue / DLQ depth","region":"${AWS::Region}","period":60,"stat":"Maximum","metrics":[["AWS/SQS","ApproximateNumberOfMessagesVisible","QueueName","${Queue}"],[".",".",".","${Dlq}"]]}},
+              {"type":"metric","x":8,"y":20,"width":8,"height":6,"properties":{"title":"WAF allowed vs blocked","region":"${AWS::Region}","period":300,"stat":"Sum","metrics":[["AWS/WAFV2","AllowedRequests","WebACL","${WebAclName}","Region","${AWS::Region}","Rule","ALL"],[".","BlockedRequests",".",".",".",".",".","."]]}},
+              {"type":"metric","x":16,"y":20,"width":8,"height":6,"properties":{"title":"API Gateway requests, 4xx/5xx and latency","region":"${AWS::Region}","period":60,"stat":"Sum","metrics":[["AWS/ApiGateway","Count","ApiName","${ProjectName}-api","Stage","prod"],[".","4XXError",".",".",".","."],[".","5XXError",".",".",".","."],[".","Latency",".",".",".",".",{"stat":"p95","yAxis":"right"}]]}},
+              {"type":"log","x":0,"y":26,"width":24,"height":6,"properties":{"title":"Recent application errors","region":"${AWS::Region}","query":"SOURCE '/${ProjectName}/app' | fields @timestamp, level, msg, path, status | filter level = 'error' or status >= 500 | sort @timestamp desc | limit 20","view":"table"}}
+            ]
+          }
+        - Alb: !ImportValue { "Fn::Sub": "${ProjectName}-AlbFullName" }
+          Tg: !ImportValue { "Fn::Sub": "${ProjectName}-TgFullName" }
+          Asg: !ImportValue { "Fn::Sub": "${ProjectName}-AsgName" }
+          Db: !ImportValue { "Fn::Sub": "${ProjectName}-DBInstanceId" }
+          OrderFn: !ImportValue { "Fn::Sub": "${ProjectName}-OrderApiFn" }
+          Queue: !ImportValue { "Fn::Sub": "${ProjectName}-OrderQueue" }
+          Dlq: !ImportValue { "Fn::Sub": "${ProjectName}-OrderDlq" }
+
+  # ---------------- Logs Insights saved queries ----------------
+  QuerySlowRequests:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: SATC/Slowest app requests
+      LogGroupNames: [!Sub "/${ProjectName}/app"]
+      QueryString: |
+        fields @timestamp, method, path, status, latency_ms, instance
+        | filter msg = "request"
+        | sort latency_ms desc
+        | limit 25
+  QueryErrorsByPath:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: SATC/5xx errors by path
+      LogGroupNames: [!Sub "/${ProjectName}/app"]
+      QueryString: |
+        fields path, status
+        | filter status >= 500
+        | stats count(*) as errors by path
+        | sort errors desc
+  QueryLatencyPercentiles:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: SATC/Latency percentiles per 5 min
+      LogGroupNames: [!Sub "/${ProjectName}/app"]
+      QueryString: |
+        filter msg = "request"
+        | stats count(*) as requests, avg(latency_ms) as avg_ms, pct(latency_ms, 95) as p95_ms, pct(latency_ms, 99) as p99_ms by bin(5m)
+  QueryRejectedTraffic:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: SATC/Rejected VPC traffic (flow logs)
+      LogGroupNames: [!Sub "/${ProjectName}/vpc-flow-logs"]
+      QueryString: |
+        fields @timestamp, srcAddr, dstAddr, dstPort, protocol, action
+        | filter action = "REJECT"
+        | stats count(*) as attempts by srcAddr, dstPort
+        | sort attempts desc
+        | limit 20
+  QueryWafBlocks:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: SATC/WAF blocked requests by rule
+      LogGroupNames: [!Sub "aws-waf-logs-${ProjectName}"]
+      QueryString: |
+        fields @timestamp, httpRequest.clientIp, httpRequest.uri, terminatingRuleId
+        | filter action = "BLOCK"
+        | stats count(*) as blocked by terminatingRuleId, httpRequest.uri
+        | sort blocked desc
+  QueryColdStarts:
+    Type: AWS::Logs::QueryDefinition
+    Properties:
+      Name: SATC/Lambda cold starts
+      LogGroupNames: [!Sub "/aws/lambda/${ProjectName}-order-api"]
+      QueryString: |
+        filter @type = "REPORT"
+        | stats count(*) as invocations, sum(strcontains(@message, "Init Duration")) as cold_starts, avg(@initDuration) as avg_init_ms, pct(@duration, 95) as p95_ms by bin(15m)
+
+  # ---------------- X-Ray ----------------
+  XRayFaultGroup:
+    Type: AWS::XRay::Group
+    Properties:
+      GroupName: !Sub "${ProjectName}-faults"
+      FilterExpression: "fault = true OR error = true OR responsetime > 1"
+      InsightsConfiguration: { InsightsEnabled: true, NotificationsEnabled: false }
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${ProjectName}-operations"
+  AlertTopicArn: { Value: !Ref AlertTopic, Export: { Name: !Sub "${ProjectName}-AlertTopicArn" } }
+  AlbErrorRateAlarmName: { Value: !Ref AlbErrorRate, Export: { Name: !Sub "${ProjectName}-AlbErrorAlarm" } }

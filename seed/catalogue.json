@@ -1,0 +1,292 @@
+{
+ "satc-catalogue": [
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "POT-001"
+     },
+     "name": {
+      "S": "Tswana clay water pot"
+     },
+     "category": {
+      "S": "pottery"
+     },
+     "price_usd": {
+      "N": "45.0"
+     },
+     "centre_id": {
+      "S": "BW-GAB"
+     },
+     "image": {
+      "S": "products/POT-001.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "POT-002"
+     },
+     "name": {
+      "S": "Hand-painted serving bowl"
+     },
+     "category": {
+      "S": "pottery"
+     },
+     "price_usd": {
+      "N": "32.0"
+     },
+     "centre_id": {
+      "S": "BW-GAB"
+     },
+     "image": {
+      "S": "products/POT-002.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "TEX-001"
+     },
+     "name": {
+      "S": "Shweshwe table runner"
+     },
+     "category": {
+      "S": "textiles"
+     },
+     "price_usd": {
+      "N": "28.0"
+     },
+     "centre_id": {
+      "S": "ZA-JHB"
+     },
+     "image": {
+      "S": "products/TEX-001.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "TEX-002"
+     },
+     "name": {
+      "S": "Hand-woven cotton throw"
+     },
+     "category": {
+      "S": "textiles"
+     },
+     "price_usd": {
+      "N": "65.0"
+     },
+     "centre_id": {
+      "S": "ZW-BUL"
+     },
+     "image": {
+      "S": "products/TEX-002.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "LEA-001"
+     },
+     "name": {
+      "S": "Kudu leather satchel"
+     },
+     "category": {
+      "S": "leather"
+     },
+     "price_usd": {
+      "N": "120.0"
+     },
+     "centre_id": {
+      "S": "NA-WDH"
+     },
+     "image": {
+      "S": "products/LEA-001.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "LEA-002"
+     },
+     "name": {
+      "S": "Woven leather belt"
+     },
+     "category": {
+      "S": "leather"
+     },
+     "price_usd": {
+      "N": "38.0"
+     },
+     "centre_id": {
+      "S": "BW-MAU"
+     },
+     "image": {
+      "S": "products/LEA-002.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "WOD-001"
+     },
+     "name": {
+      "S": "Mukwa wood elephant carving"
+     },
+     "category": {
+      "S": "wood"
+     },
+     "price_usd": {
+      "N": "85.0"
+     },
+     "centre_id": {
+      "S": "ZW-HRE"
+     },
+     "image": {
+      "S": "products/WOD-001.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "WOD-002"
+     },
+     "name": {
+      "S": "Serpentine stone bird"
+     },
+     "category": {
+      "S": "wood"
+     },
+     "price_usd": {
+      "N": "55.0"
+     },
+     "centre_id": {
+      "S": "ZW-HRE"
+     },
+     "image": {
+      "S": "products/WOD-002.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "SKN-001"
+     },
+     "name": {
+      "S": "Marula oil body butter"
+     },
+     "category": {
+      "S": "skincare"
+     },
+     "price_usd": {
+      "N": "18.5"
+     },
+     "centre_id": {
+      "S": "NA-WDH"
+     },
+     "image": {
+      "S": "products/SKN-001.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "SKN-002"
+     },
+     "name": {
+      "S": "Kalahari melon seed soap"
+     },
+     "category": {
+      "S": "skincare"
+     },
+     "price_usd": {
+      "N": "9.9"
+     },
+     "centre_id": {
+      "S": "NA-WDH"
+     },
+     "image": {
+      "S": "products/SKN-002.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "JEW-001"
+     },
+     "name": {
+      "S": "Zulu beaded necklace"
+     },
+     "category": {
+      "S": "jewellery"
+     },
+     "price_usd": {
+      "N": "42.0"
+     },
+     "centre_id": {
+      "S": "ZA-DBN"
+     },
+     "image": {
+      "S": "products/JEW-001.jpg"
+     }
+    }
+   }
+  },
+  {
+   "PutRequest": {
+    "Item": {
+     "product_id": {
+      "S": "JEW-002"
+     },
+     "name": {
+      "S": "Copper wire bangle set"
+     },
+     "category": {
+      "S": "jewellery"
+     },
+     "price_usd": {
+      "N": "24.0"
+     },
+     "centre_id": {
+      "S": "NA-SWA"
+     },
+     "image": {
+      "S": "products/JEW-002.jpg"
+     }
+    }
+   }
+  }
+ ]
+}
